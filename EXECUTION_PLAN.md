@@ -1,6 +1,8 @@
 # Execution Plan, Risk Register & Pre-Production Gate
 
-**Pilot Strategy:** Launch with **one garage in France** (`FR`) first, keeping **Tunisia** (`TN`) cleanly isolated behind `market_config` so expansion requires configuration and local supplier/telephony onboarding rather than a rewrite.
+**Pilot Strategy:** Launch with **one garage in France** (`FR`). **Tunisia** (`TN`) stays behind `market_config` so it is not a second codebase. Activating it still means a local number, suppliers, a language eval, and the compliance gate below — configuration alone does not make it live.
+
+Day 1 below is the only slice committed to 24 hours. The later rows are the order of work for one engineer using coding agents, assuming the garage answers content questions quickly. They slip if supplier access, historical messages, or legal sign-off are late. The order does not change when the dates do.
 
 ---
 
@@ -8,11 +10,11 @@
 
 | Phase | What Ships | How It De-Risks the Next Phase |
 | :--- | :--- | :--- |
-| **Day 1** | Shared core (`ChannelMessage` contract, Postgres durable `inbox`/`outbox`, Baileys adapter on a dedicated test/pilot number). Receptionist WhatsApp text (curated KB Q&A, qualification, human handoff). Procurement WhatsApp-only slice (admin job form → `#code` RFQ to 1 supplier group → LLM extraction side-by-side with raw text → Web UI/signed-link approval of immutable `basket_hash` → 1-click manual send). | Proves end-to-end message persistence, routing, and immutable approval UX in 24h with **zero autonomous spend** and **zero calendar-mutation risk**. |
-| **Week 1** | **Receptionist Pilot (FR):** Real garage `knowledge_base` & `service_catalog`, resource-level calendar with PostgreSQL `tstzrange` + `btree_gist` exclusion constraint, temporary holds, booking-ref move/cancel auth, handoff summaries, call-forwarding + opted-in missed-call/voicemail queue. Collect ~50 real customer and ~50 real supplier messages as an evaluation dataset. | Validates abstain/handoff thresholds and builds a real-world test set before trusting automated extraction or Tunisian dialect handling. |
-| **Week 2** | **Procurement Multi-Channel:** Add email supplier adapter, full quote normalization (`TTC` vs. confirmed `ex-VAT`, units/packs, delivery fees, min orders), split vs. single-supplier complete-basket comparison, `N`-minute cancel window + business-hours dispatch, and `UNKNOWN` order reconciliation flow. Benchmark extraction accuracy on the 50+ real supplier messages. | Grounds quote normalization and routing accuracy on messy real-world supplier text before adding live API ordering. |
-| **Week 3** | **Supplier API & Full Optimizer:** Integrate the supplier pricing/availability API (with pre-dispatch stock/price freshness re-check), enable all three optimization modes (`cheapest`, `fastest`, `balanced` via `daily_delay_cost`), and harden heartbeat/out-of-band alerting. | Ensures API staleness and split-basket edge cases are handled safely before expanding. |
-| **Later** | **Tunisia Rollout & Cloud API Migration:** Activate `TN` `market_config` (TND, `Africa/Tunis`, Tunisian Arabizi evaluation set, INPDP compliance sign-off); migrate WhatsApp adapter to Meta Cloud API (new OBA API-managed group if eligible, else 1:1 `supplier_thread`s); evaluate live phone voice agent once telephony + dialect accuracy justify latency/cost. | Decouples core pilot value from OBA approval timelines, Tunisian legal formalities, and telephony complexity. |
+| **Day 1 (24 hours)** | One garage, French WhatsApp text, dedicated test number. Postgres `inbox` (write before handling) and `outbox`, one worker. Receptionist: French KB answers (hours, services, ranges, directions), qualification, handoff summary. Voice notes stored and handed off, not transcribed. English gets a canned French/English handoff unless a fact template has already been entered. Procurement: owner login, one supplier group, RFQ with `#code`, raw reply beside extraction, owner ticks lines, `basket_hash` frozen, one **Send** click in that session. Unacked send becomes `UNKNOWN` and is not retried. No second send on Day 1. | Controlled demonstrator on a test number: proves a message that reached us is not dropped, a job is not guessed, and money moves only on an explicit click. No ranking and no approval link, because both are easy to demo incorrectly. |
+| **Week 1** | **Receptionist pilot (FR):** Garage-supplied `knowledge_base` and `service_catalog`, resource calendar with the PostgreSQL exclusion constraint, expiring holds, booking-ref move/cancel, handoff summaries. Call forwarding is implemented here; the garage's public number is not pointed at it until the launch gate is signed. Voice notes transcribed and read back before a booking change. Missed-call transcription only after the recording notice is confirmed. The eval set is an export of existing chats. | The calendar cannot double-book even if two requests race. Automatic ranking does not start until real messages have been reviewed. The test number is not the plan for collecting that volume. The chat export is customer personal data and follows the same retention rules as live threads. |
+| **Week 2** | **Procurement multi-channel:** Email supplier adapter. Quote normalization and complete-basket **Cheapest** and **Fastest** (Total Payable rules in the PRD). A mixed currency stays out of the ranking unless the owner stores a rate on the basket; there is no live FX feed. Signed view-links: GET shows the basket, POST confirms, token bound to `basket_hash` and an expiry. `N`-minute cancel window and dispatch only inside supplier opening hours, re-checking `valid_until` at send time. Owner screen for `UNKNOWN`: confirm it arrived, or authorize `dispatch_attempt` 2. Benchmark extraction on the real messages before trusting it. | Ranking and unattended send start only after normalization, a side-effect-free approval URL, and a measured extraction error rate. |
+| **Week 3** | **Supplier API and Balanced mode:** Pricing/availability API with a pre-dispatch stock and price re-check. **Balanced** only when `daily_delay_cost` is set in market currency. Heartbeat and out-of-band alerts hardened. | API staleness cannot change an approved basket in silence. Balanced cannot ship with a made-up delay cost. |
+| **Later** | **Tunisia and Cloud API:** Activate `TN` only after the compliance gate, a TN number, and suppliers. Arabic and Arabizi replies stay on handoff until their eval set passes. Migrate WhatsApp to the Meta Cloud API (new OBA-managed group if the current Groups API limits fit the supplier, otherwise 1:1 `supplier_thread`s). Consider a live phone agent only after telephony and dialect accuracy justify it. | The France pilot does not wait on OBA approval, Tunisian transfer formalities, or a voice stack. |
 
 ---
 
@@ -20,42 +22,46 @@
 
 | Risk | Concrete Mitigation |
 | :--- | :--- |
-| **Unofficial WhatsApp ban or dropped session** | Dedicated pilot number (never the garage's main line), low natural volume, explicit owner ToS risk acknowledgement, periodic self-ping heartbeat, missing-inbound alerts, email/SMS out-of-band owner alerts, automatic email fallback for dual-channel suppliers, and job pausing instead of silent failure. |
-| **Duplicate or lost order on crash** | Durable `inbox` written before processing; `outbox` idempotency key `(basket_hash, supplier_id)`; strictly at-most-once order dispatch (`UNKNOWN` state blocks auto-resend and triggers owner reconciliation using unique `#ORD-...` reference). |
-| **Wrong LLM extraction (price, unit, VAT)** | Strict schema validation, raw supplier text span rendered next to every parsed cell, `unknown` flags instead of silent VAT/unit assumptions, benchmarked against a 50-message real eval set, owner edits create a clean revision. |
-| **Misrouted supplier quote or ambiguous `"OK"`/`"STOP"`** | Layered deterministic matching (`quoted_message_id` → `#code` → unique open job), `unrouted` quarantine queue, `"OK"` never authorizes spend (returns signed link), verified-owner `"STOP"` fails safe by pausing all unsent/in-window orders when ambiguous. |
-| **Misleading optimization on partial/stale quotes** | Rank only 100%-complete baskets, re-check supplier API stock/price right before dispatch, and block silent cross-currency (`EUR`/`TND`) comparisons without an explicit FX rule. |
-| **Double-booked bay or unauthorized booking edit** | PostgreSQL `EXCLUDE USING gist` on `(resource_id, slot_range)` (`tstzrange` + `btree_gist`), short-lived expiring holds, and phone + booking-reference verification for moves/cancellations. |
-| **Mixed French / Arabic / Tunisian dialect errors** | Build real dialect test set during Week 1; abstain and hand off whenever classifier confidence is low or mixed-script intent is ambiguous. |
-| **Supplier ignores formatting conventions** | Ask the key supplier to use WhatsApp quote-reply at onboarding; keep `unrouted` fallback + one-tap owner assignment so pilot works even if suppliers reply messily. |
-| **Owner mistrust of AI decisions** | Zero unapproved orders, deterministic order templates, side-by-side raw text, full `audit_log`, and explicit cost/time delta explanations. |
+| **Unofficial WhatsApp ban or dropped session** | Dedicated pilot number (never the garage's main line), low natural volume, explicit owner acknowledgement of ban risk, socket monitoring, self-ping heartbeat, missing-inbound alerts, email/SMS to the owner, email fallback for suppliers who have email, pause the job instead of failing silently. On reconnect, pull the recent history the library can still return before the collection timer is treated as complete. |
+| **Duplicate or lost order on crash** | Durable `inbox` written before processing. Order key `(order, basket_hash, supplier_id, dispatch_attempt)`. Same attempt is never sent twice. `UNKNOWN` blocks an automatic resend. A new attempt happens only after the owner says the supplier did not receive it. Reconciliation uses the order reference (`#ORD-...`). |
+| **Wrong LLM extraction (price, unit, VAT)** | Schema validation, raw text beside every parsed cell, `unknown` excluded from ranking, owner corrections stored as a new revision rather than an overwrite, benchmark on real messages before Week 2 ranking. |
+| **Misrouted quote, or `"OK"` / `"STOP"`** | Match quoted reply, then `#code`, then a unique VIN, then "this supplier has only one open job". No part-name matching. `"OK"` never spends. `"STOP"` is honored only from an allowlisted owner number, and only pauses unsent work. |
+| **Approval link prefetch or forward** | Not built on Day 1. When built: GET has no side effect, token is tied to one `basket_hash` and an expiry, confirm is a button, decision is audited. A stolen owner phone can still confirm until expiry; that residual risk is accepted for the pilot rather than adding a second device factor. |
+| **Misleading optimization** | Rank only complete baskets, on Total Payable unless VAT recovery is explicitly confirmed. No cross-currency comparison without a rate stored on the basket. Balanced stays off until `daily_delay_cost` is set. Re-check API stock and price only for API lines, immediately before send. |
+| **Double-booked bay or unauthorized booking edit** | PostgreSQL exclusion constraint on active holds and confirmed bookings only, so an expired hold does not block the bay. Move/cancel needs phone plus booking reference, or a confirm page. The link does not change the booking on GET. |
+| **French customers writing in English, or TN dialect** | Canned French/English handoff. Fact templates only where a string has been entered. The model does not translate prices or run the English qualification script. Arabic and Arabizi hand off until a labeled set passes. Low confidence hands off in every language. |
+| **Supplier ignores formatting** | Ask the key supplier to use quote-reply at onboarding. Unrouted queue and one-tap owner assignment still work when they don't. |
+| **Owner mistrust** | No unapproved orders, deterministic order text, raw supplier text beside numbers, `audit_log`, and cost and time deltas in the market currency and in business time. |
 
 ---
 
 ## 3. Pilot Success Measures
 
-- **Safety:** `0` orders dispatched without an explicit `basket_hash` approval; `0` duplicate orders sent.
-- **Data Integrity:** `0` lost inbound messages after adapter ACK; `100%` of ambiguous routes quarantined rather than guessed.
-- **Extraction Quality:** Share of quote lines accepted by the owner without manual price/unit correction (baseline measured in Week 1–2 on real messages before setting a hard threshold).
-- **Operational Speed & Receptionist Precision:** Median time from RFQ send to first normalized comparison; appropriate human handoff rate vs. false-confidence answers.
+- **Safety:** `0` orders whose payload is not the approved `basket_version`. `0` approvals caused by opening a URL. `0` duplicate sends for the same `dispatch_attempt`.
+- **Data integrity:** `0` inbound messages lost after the adapter has accepted them. `100%` of ambiguous routes quarantined rather than guessed.
+- **Extraction quality:** Share of quote lines the owner accepts without a price or unit correction. Measure on the real set in Weeks 1–2 before setting a numeric bar.
+- **Operational:** Median time from RFQ send to a comparison a human can act on. Handoff rate reviewed against cases where the bot answered and should not have.
 
 ---
 
 ## 4. Pre-Production Compliance & Launch Gate
 
-Before moving from internal/controlled pilot testing to live customer and supplier production traffic, validate and sign off on the following legal and platform requirements (treated as mandatory launch dependencies, not assumed solved by a consent snippet):
+The France pilot can run on the dedicated number with the owner, staff, and the supplier they already buy from. Sign off the following before the receptionist is placed on the garage's real customer number, before voicemail transcription, and before any Tunisia traffic. These are launch gates, not copy on a consent screen.
 
-1. **France (GDPR) & Tunisia (Organic Law 2004-63):** Confirm lawful basis, data-retention limits, data-subject rights, and **INPDP** prior declaration/processing formalities required in Tunisia.
-2. **Call Recording & Voicemail Transcription:** Verify required caller notices and consent rules in both jurisdictions before enabling voicemail/call transcription.
-3. **Cross-Border LLM Data Processing:** Document which fields are sent to external LLM providers (minimize PII—strip customer names/phones where not needed), verify DPA/retention policies, and confirm cross-border transfer compliance.
-4. **WhatsApp Opt-In & Messaging Policy:** Enforce Meta's Business Messaging Policy—an inbound phone call does **not** grant WhatsApp opt-in. Send automated WhatsApp follow-ups after missed calls/voicemail only when explicit WhatsApp opt-in is recorded, and honor opt-out commands immediately.
+1. **France (GDPR) and Tunisia (Organic Law 2004-63).** Confirm the lawful basis, retention, and data-subject rights. Organic Law 2004-63 is the Tunisian statute in force; a replacement bill is not a rule until it is enacted, so re-check at launch. Tunisian personal data sent abroad — including a France-hosted database and a foreign LLM — needs the transfer authorization that statute requires. Do not turn on Tunisia on an EU-hosted stack before that sign-off.
+2. **Call recording and voicemail transcription.** Confirm caller-notice rules in the market you are about to enable. Until then, forward the call and do not transcribe it.
+3. **Cross-border LLM processing.** List the fields that leave the network. Send a VIN or a plate only when the extraction task needs it. Strip customer name and phone when they are not required. Confirm the provider's DPA, retention, and transfer basis.
+4. **WhatsApp opt-in.** An inbound phone call is not WhatsApp opt-in. Automated WhatsApp follow-up after a missed call goes out only when opt-in is on file. Honor opt-out immediately.
+5. **Supplier RFQ content.** Quote requests carry the job code, VIN, and parts. They do not carry the customer name or phone.
 
 ---
 
 ## 5. Open Questions for Onboarding
 
-1. **Target Supplier API:** Which supplier platform is in scope, what are its auth/rate limits, and does it expose real-time stock reservation or read-only pricing/availability?
-2. **Supplier Order Confirmations:** Do the garage's key WhatsApp/email suppliers confirm orders in writing, and do they reference order IDs consistently?
-3. **Confirmed Tax Treatment (`FR` & `TN`):** What is the garage entity's exact VAT recovery status in France and Tunisia, and do any local suppliers quote informally without VAT invoices?
-4. **Daily Volume:** Expected daily inbound customer threads and concurrent active procurement jobs to size worker/heartbeat thresholds.
-5. **WhatsApp Cloud API / OBA Eligibility:** Does the France garage entity meet Meta's Official Business Account (OBA) criteria for the Groups API, or should migration target 1:1 `supplier_thread`s from the start?
+1. **Target supplier API:** Which platform, what auth and rate limits, and does it reserve stock or only read price and availability?
+2. **Order confirmations:** Do the key WhatsApp and email suppliers confirm in writing, and do they repeat our order reference?
+3. **Tax treatment (`FR` and `TN`):** Is VAT recoverable for this garage entity in each country, and which suppliers quote without a VAT invoice?
+4. **Daily volume:** Expected customer threads and concurrent procurement jobs, so heartbeat and review thresholds are sized to this shop.
+5. **WhatsApp Cloud API / OBA:** Does this French entity meet current Official Business Account criteria for the Groups API, or should migration plan on 1:1 threads from the start? Re-check the participant cap at that time.
+6. **Languages:** What share of customer messages are English, and which facts (hours, address) should exist as approved English templates on day one? For Tunisia, what share are Arabic or Arabizi?
+7. **Owner allowlist:** Which WhatsApp numbers may pause an order with `"STOP"`, and who holds the admin login?
